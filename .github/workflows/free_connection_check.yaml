@@ -1,0 +1,78 @@
+name: Free connection check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  connection-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check APIs and one free-model synthetic forecast
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          
+          def request(label, url, token, scheme, body=None):
+              if not token:
+                  raise SystemExit(f"{label}: missing repository secret")
+              headers = {"Authorization": f"{scheme} {token}", "Accept": "application/json", "User-Agent": "MetaculusBotConnectionCheck/1.0"}
+              data = None
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode()
+              req = urllib.request.Request(url, data=data, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  raise SystemExit(f"{label}: HTTP {exc.code}") from None
+              except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                  raise SystemExit(f"{label}: {type(exc).__name__}") from None
+          
+          def main():
+              metaculus = os.environ.get("METACULUS_TOKEN")
+              openrouter = os.environ.get("OPENROUTER_API_KEY")
+              posts = request("Metaculus read", "https://www.metaculus.com/api/posts/?limit=1", metaculus, "Token")
+              if not isinstance(posts, dict) or not isinstance(posts.get("results"), list):
+                  raise SystemExit("Metaculus: unexpected response format")
+              print("Metaculus read-only connection: OK")
+              key = request("OpenRouter key", "https://openrouter.ai/api/v1/key", openrouter, "Bearer")
+              if not isinstance(key, dict) or not isinstance(key.get("data"), dict):
+                  raise SystemExit("OpenRouter: unexpected key response")
+              print("OpenRouter key connection: OK")
+              response = request("OpenRouter free forecast", "https://openrouter.ai/api/v1/chat/completions", openrouter, "Bearer", {
+                  "model": "openrouter/free",
+                  "messages": [{"role": "user", "content": "An ideal fair coin is tossed once. What is the probability of heads? Output only the decimal probability."}],
+                  "max_tokens": 128,
+              })
+              choices = response.get("choices", [])
+              if not choices or not choices[0].get("message", {}).get("content"):
+                  raise SystemExit("OpenRouter: no model answer")
+              answer = choices[0]["message"]["content"].strip()
+              normalized = answer.strip(" `*$").replace("%", "")
+              try:
+                  probability = float(normalized)
+                  if "%" in answer:
+                      probability /= 100
+              except ValueError:
+                  raise SystemExit("OpenRouter: model answered but did not return a valid number") from None
+              if abs(probability - 0.5) > 1e-9:
+                  raise SystemExit("OpenRouter: synthetic forecast did not match expected 0.5")
+              print("Free model synthetic forecast: correct (0.5)")
+              print("No predictions or comments were sent to Metaculus.")
+          
+          if __name__ == "__main__":
+              main()
+          PY
